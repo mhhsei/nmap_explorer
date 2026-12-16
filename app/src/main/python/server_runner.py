@@ -7,7 +7,38 @@
 import os
 import threading
 import socket
-from bottle import run
+import socketserver
+from wsgiref.simple_server import make_server, WSGIServer, WSGIRequestHandler
+from bottle import run, ServerAdapter
+
+
+class _QuietWSGIHandler(WSGIRequestHandler):
+    """關閉每次請求的 stderr 列印開銷，避免高頻 GPS 與轉向 API 寫入日誌拖慢執行緒"""
+    def log_message(self, format, *args):
+        return
+
+
+class _ThreadingWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
+    """多執行緒並發 WSGI 伺服器：每個請求獨立 daemon 執行緒，防止請求排隊阻塞"""
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class ThreadedWSGIRefServer(ServerAdapter):
+    """
+    【多執行緒 Bottle 伺服器轉接器】
+    生活化比喻：原本只有一個櫃檯人員同時只能服務一位客人，
+    改成多櫃檯併發服務，定位更新、轉向與圖資查詢互不阻塞。
+    """
+    def run(self, handler):
+        httpd = make_server(
+            self.host,
+            self.port,
+            handler,
+            server_class=_ThreadingWSGIServer,
+            handler_class=_QuietWSGIHandler
+        )
+        httpd.serve_forever()
 
 def is_server_alive(host="127.0.0.1", port=8000):
     """
@@ -56,8 +87,8 @@ def start_server_in_background(host="127.0.0.1", port=8000, data_dir=None):
     def _run():
         try:
             from server import app
-            # 靜默啟動 Bottle 伺服器
-            run(app, host=host, port=port, quiet=True)
+            # 啟動多執行緒靜默 Bottle 伺服器，消除單執行緒請求排隊阻塞
+            run(app, host=host, port=port, server=ThreadedWSGIRefServer, quiet=True)
         except OSError as e:
             # 若發生通訊埠佔用衝突且服務已活則忽略，其餘錯誤照常記錄
             if "Address already in use" in str(e) or "10048" in str(e) or "98" in str(e):

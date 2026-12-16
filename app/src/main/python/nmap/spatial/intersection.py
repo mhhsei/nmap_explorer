@@ -129,10 +129,12 @@ class IntersectionAnalyzer:
             "left": {"name": "左側", "candidate": None}
         }
 
-        # 遍歷周遭所有路口節點
-        for item in world_model.junction_rtree.intersection(bounds, objects=True):
-            node_id, degree, n_lat, n_lon = item.object[:4]
-            junction_meta = item.object[4] if len(item.object) > 4 else {}
+        # 遍歷周遭所有路口節點（使用 query_raw 免除 SpatialItem 包裝）
+        for obj in world_model.junction_rtree.query_raw(bounds):
+            node_id, degree, n_lat, n_lon = obj[:4]
+            junction_meta = obj[4] if len(obj) > 4 else {}
+            if degree < 3:
+                continue
             dist = haversine_distance(lat, lon, n_lat, n_lon)
             if dist > max_search_radius_m:
                 continue
@@ -243,7 +245,17 @@ class IntersectionAnalyzer:
             "found_any": found_any
         }
 
-    def analyze(self, lat: float, lon: float, heading_deg: float, world_model: WorldModel, max_distance_m: float = 60.0, signal_announce_distance_m: float = 10.0, curr_road_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def analyze(
+        self,
+        lat: float,
+        lon: float,
+        heading_deg: float,
+        world_model: WorldModel,
+        max_distance_m: float = 60.0,
+        signal_announce_distance_m: float = 10.0,
+        curr_road_info: Optional[Dict[str, Any]] = None,
+        include_surrounding: bool = True
+    ) -> Dict[str, Any]:
         """
         【分析前方 60 公尺內的路口結構與過馬路安全性】
         作用：
@@ -256,26 +268,25 @@ class IntersectionAnalyzer:
         radius_deg_lat = max_distance_m / 111139.0
         bounds = (lon - radius_deg_lon, lat - radius_deg_lat, lon + radius_deg_lon, lat + radius_deg_lat)
 
-        # 1. 空間索引搜尋前方附近的斑馬線節點
+        # 1. 空間索引搜尋前方附近的斑馬線節點（使用 query_raw 與單次局部平面座標）
+        m_per_lat = 111139.0
+        m_per_lon = 111139.0 * cos_lat
         nearby_crossings = []
-        for item in world_model.crossing_rtree.intersection(bounds, objects=True):
-            cr = item.object
+        for cr in world_model.crossing_rtree.query_raw(bounds):
             c_lat, c_lon = cr["lat"], cr["lon"]
-            dist = haversine_distance(lat, lon, c_lat, c_lon)
+            dx = (c_lon - lon) * m_per_lon
+            dy = (c_lat - lat) * m_per_lat
+            dist = math.hypot(dx, dy)
             if dist <= max_distance_m:
-                t_brng = calculate_bearing(lat, lon, c_lat, c_lon)
+                t_brng = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
                 rel_brng = relative_bearing(heading_deg, t_brng)
-                
-                # 篩選前方視野內（朝向 ±100 度角以內）的設施
                 if abs(rel_brng) <= 100:
-                    clock = bearing_to_clock_position(rel_brng)
-                    rel_dir = bearing_to_relative_direction(rel_brng)
                     nearby_crossings.append({
                         "id": cr["id"],
                         "distance_m": round(dist, 1),
                         "relative_bearing_deg": round(rel_brng, 1),
-                        "clock_position": clock,
-                        "relative_direction": rel_dir,
+                        "clock_position": bearing_to_clock_position(rel_brng),
+                        "relative_direction": bearing_to_relative_direction(rel_brng),
                         "crossing_type": cr.get("crossing_type", "zebra"),
                         "crossing_signals": cr.get("crossing_signals", "no"),
                         "tactile_paving": cr.get("tactile_paving", "unknown")
@@ -285,22 +296,21 @@ class IntersectionAnalyzer:
 
         # 2. 空間索引搜尋前方附近的紅綠燈號誌
         nearby_signals = []
-        for item in world_model.traffic_signal_rtree.intersection(bounds, objects=True):
-            ts = item.object
+        for ts in world_model.traffic_signal_rtree.query_raw(bounds):
             s_lat, s_lon = ts["lat"], ts["lon"]
-            dist = haversine_distance(lat, lon, s_lat, s_lon)
+            dx = (s_lon - lon) * m_per_lon
+            dy = (s_lat - lat) * m_per_lat
+            dist = math.hypot(dx, dy)
             if dist <= max_distance_m:
-                t_brng = calculate_bearing(lat, lon, s_lat, s_lon)
+                t_brng = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
                 rel_brng = relative_bearing(heading_deg, t_brng)
                 if abs(rel_brng) <= 100:
-                    clock = bearing_to_clock_position(rel_brng)
-                    rel_dir = bearing_to_relative_direction(rel_brng)
                     nearby_signals.append({
                         "id": ts["id"],
                         "distance_m": round(dist, 1),
                         "relative_bearing_deg": round(rel_brng, 1),
-                        "clock_position": clock,
-                        "relative_direction": rel_dir,
+                        "clock_position": bearing_to_clock_position(rel_brng),
+                        "relative_direction": bearing_to_relative_direction(rel_brng),
                         "sound": ts.get("sound", "unknown")
                     })
 
@@ -319,43 +329,49 @@ class IntersectionAnalyzer:
             curr_road_info = world_model.get_road_info(lat, lon, heading_deg)
         curr_street = curr_road_info.get("street_name", "")
 
-        # 延伸至前方 500 公尺搜尋實體路口節點
-        max_junction_distance_m = max(max_distance_m, 500.0)
-        j_radius_deg_lon = max_junction_distance_m / (111139.0 * cos_lat)
-        j_radius_deg_lat = max_junction_distance_m / 111139.0
-        j_bounds = (lon - j_radius_deg_lon, lat - j_radius_deg_lat, lon + j_radius_deg_lon, lat + j_radius_deg_lat)
+        # 漸進式搜尋半徑：先查前方 120m（95% 情況即時命中），找不到才擴大至 500m，大幅省下掃描數百個遠方節點的開銷
         closest_junction_meta = {}
-
         extract_node_branches = lambda n_id, n_lt, n_ln, n_set: self.extract_node_branches(
             n_id, n_lt, n_ln, n_set, heading_deg, world_model, curr_street
         )
 
-        # 收集前方所有路口候選節點
         front_junction_candidates = []
-        for item in world_model.junction_rtree.intersection(j_bounds, objects=True):
-            node_id, degree, n_lat, n_lon = item.object[:4]
-            junction_meta = item.object[4] if len(item.object) > 4 else {}
-            dist = haversine_distance(lat, lon, n_lat, n_lon)
-            
-            if dist <= max_junction_distance_m:
-                t_brng = calculate_bearing(lat, lon, n_lat, n_lon)
-                rel_brng = relative_bearing(heading_deg, t_brng)
-                is_front = abs(rel_brng) <= 75 or (dist < 12.0 and abs(rel_brng) <= 90)
-                if is_front:
-                    physical_neighbors = (set(world_model.road_graph.predecessors(node_id)) | set(world_model.road_graph.successors(node_id))) - {node_id}
-                    real_degree = len(physical_neighbors)
-                    if real_degree >= 3:
-                        front_junction_candidates.append({
-                            "node_id": node_id,
-                            "degree": real_degree,
-                            "lat": n_lat,
-                            "lon": n_lon,
-                            "dist": dist,
-                            "t_brng": t_brng,
-                            "rel_brng": rel_brng,
-                            "meta": junction_meta,
-                            "physical_neighbors": physical_neighbors
-                        })
+        search_radii = (120.0, max(max_distance_m, 500.0))
+        for search_r in search_radii:
+            j_radius_deg_lon = search_r / m_per_lon
+            j_radius_deg_lat = search_r / m_per_lat
+            j_bounds = (lon - j_radius_deg_lon, lat - j_radius_deg_lat, lon + j_radius_deg_lon, lat + j_radius_deg_lat)
+
+            for obj in world_model.junction_rtree.query_raw(j_bounds):
+                node_id, degree, n_lat, n_lon = obj[:4]
+                if degree < 3:
+                    continue
+                junction_meta = obj[4] if len(obj) > 4 else {}
+                dx = (n_lon - lon) * m_per_lon
+                dy = (n_lat - lat) * m_per_lat
+                dist = math.hypot(dx, dy)
+
+                if dist <= search_r:
+                    t_brng = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
+                    rel_brng = relative_bearing(heading_deg, t_brng)
+                    is_front = abs(rel_brng) <= 75 or (dist < 12.0 and abs(rel_brng) <= 90)
+                    if is_front:
+                        physical_neighbors = (set(world_model.road_graph.predecessors(node_id)) | set(world_model.road_graph.successors(node_id))) - {node_id}
+                        real_degree = len(physical_neighbors)
+                        if real_degree >= 3:
+                            front_junction_candidates.append({
+                                "node_id": node_id,
+                                "degree": real_degree,
+                                "lat": n_lat,
+                                "lon": n_lon,
+                                "dist": dist,
+                                "t_brng": t_brng,
+                                "rel_brng": rel_brng,
+                                "meta": junction_meta,
+                                "physical_neighbors": physical_neighbors
+                            })
+            if front_junction_candidates:
+                break
 
         front_junction_candidates.sort(key=lambda x: x["dist"])
 
@@ -593,20 +609,23 @@ class IntersectionAnalyzer:
                 report_lines.append(f"前方 {c['distance_m']} 公尺處設有斑馬線。")
 
 
-        # 執行周遭四向象限路口探測（無死角抓取各方向最近路口）
-        surrounding_result = self.analyze_surrounding_junctions(
-            lat, lon, heading_deg, world_model, curr_road_info=curr_road_info, max_search_radius_m=1200.0
-        )
-        if surrounding_result.get('found_any'):
-            surrounding_sectors = surrounding_result.get('sectors', {})
-            other_branches = []
-            for k in ['left', 'right', 'back']:
-                s = surrounding_sectors.get(k)
-                if s and s['distance_m'] <= 350.0:
-                    sig_info = '（設有聲號誌）' if s.get('has_aps') else ('（設紅綠燈）' if s.get('is_signalized') else '')
-                    other_branches.append(f"• {s['sector_name']} ({s['clock_position']} {round(s['distance_m'])}米)：【{s['junction_name']}】{sig_info}")
-            if other_branches:
-                report_lines.append("周遭其他方向最近路口：\n" + "\n".join(other_branches))
+        # 執行周遭四向象限路口探測（輕量模式略過 1200 公尺全圖掃描，按 I 鍵或首次初始化仍完整查詢）
+        if include_surrounding:
+            surrounding_result = self.analyze_surrounding_junctions(
+                lat, lon, heading_deg, world_model, curr_road_info=curr_road_info, max_search_radius_m=1200.0
+            )
+            if surrounding_result.get('found_any'):
+                surrounding_sectors = surrounding_result.get('sectors', {})
+                other_branches = []
+                for k in ['left', 'right', 'back']:
+                    s = surrounding_sectors.get(k)
+                    if s and s['distance_m'] <= 350.0:
+                        sig_info = '（設有聲號誌）' if s.get('has_aps') else ('（設紅綠燈）' if s.get('is_signalized') else '')
+                        other_branches.append(f"• {s['sector_name']} ({s['clock_position']} {round(s['distance_m'])}米)：【{s['junction_name']}】{sig_info}")
+                if other_branches:
+                    report_lines.append("周遭其他方向最近路口：\n" + "\n".join(other_branches))
+        else:
+            surrounding_result = {"sectors": None, "report": "", "found_any": False}
 
         detailed_report_str = "\n".join(report_lines)
 

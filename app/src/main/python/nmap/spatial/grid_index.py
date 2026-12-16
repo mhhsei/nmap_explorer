@@ -94,3 +94,29 @@ class GridSpatialIndex:
                                 else:
                                     yield item_id
 
+    def query_raw(self, bounds: Tuple[float, float, float, float]) -> Generator[Any, None, None]:
+        """
+        【零包裝極速空間查詢】
+        直接產出原始物件而不配置 SpatialItem 容器，降低高頻查詢時的記憶體分配與 GC 負擔。
+        """
+        min_lon, min_lat, max_lon, max_lat = bounds
+        cell_size = self.cell_size
+        min_cell_x = math.floor(min_lon / cell_size)
+        min_cell_y = math.floor(min_lat / cell_size)
+        max_cell_x = math.floor(max_lon / cell_size)
+        max_cell_y = math.floor(max_lat / cell_size)
+
+        seen_ids = set()
+        grid = self.grid
+
+        for x in range(min_cell_x, max_cell_x + 1):
+            for y in range(min_cell_y, max_cell_y + 1):
+                cell_items = grid.get((x, y))
+                if cell_items is not None:
+                    for item_id, item_bounds, obj in cell_items:
+                        if item_id not in seen_ids:
+                            ib_min_lon, ib_min_lat, ib_max_lon, ib_max_lat = item_bounds
+                            if not (ib_max_lon < min_lon or ib_min_lon > max_lon or ib_max_lat < min_lat or ib_min_lat > max_lat):
+                                seen_ids.add(item_id)
+                                yield obj
+

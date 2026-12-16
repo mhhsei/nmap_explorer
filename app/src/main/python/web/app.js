@@ -687,6 +687,9 @@ class NmapWebApp {
     this.sessionDetectedPois = new Map();
     this.sessionInteractions = [];
     this.sessionAnomalies = [];
+    this.apiLatencyStats = { count: 0, sumMs: 0, maxMs: 0, serverSumMs: 0 };
+    this.lastPoiRenderSignature = "";
+    this.radarRenderScheduled = false;
     this.currentRoadName = "";
     this.lastSpokenDoor = "";
     this.lastSpokenIntersection = "";
@@ -1032,7 +1035,13 @@ class NmapWebApp {
                     total_speech_count: this.sessionSpeechHistory ? this.sessionSpeechHistory.length : 0,
                     total_pois_detected: detectedList.length,
                     total_interactions: this.sessionInteractions ? this.sessionInteractions.length : 0,
-                    total_traces: this.sessionCausalityTrace ? this.sessionCausalityTrace.length : 0
+                    total_traces: this.sessionCausalityTrace ? this.sessionCausalityTrace.length : 0,
+                    total_anomalies: this.sessionAnomalies ? this.sessionAnomalies.length : 0,
+                    avg_api_latency_ms: (this.apiLatencyStats && this.apiLatencyStats.count > 0)
+                        ? Math.round((this.apiLatencyStats.sumMs / this.apiLatencyStats.count) * 10) / 10 : 0,
+                    max_api_latency_ms: this.apiLatencyStats ? this.apiLatencyStats.maxMs : 0,
+                    avg_server_ms: (this.apiLatencyStats && this.apiLatencyStats.count > 0)
+                        ? Math.round((this.apiLatencyStats.serverSumMs / this.apiLatencyStats.count) * 10) / 10 : 0
                 },
                 currentRoad: this.currentRoadName || (this.currentStreetName || "未知道路"),
                 lastDoor: this.lastSpokenDoor || "",
@@ -1897,12 +1906,20 @@ class NmapWebApp {
 
     const realtime = this.getRealtimePois();
     if (!realtime || realtime.length === 0) {
-      this.poiContainer.innerHTML = '<p class="empty-tip">周遭 100 公尺內無特別登錄的設施。</p>';
+      if (this.lastPoiRenderSignature !== "EMPTY") {
+        this.lastPoiRenderSignature = "EMPTY";
+        this.poiContainer.innerHTML = '<p class="empty-tip">周遭 100 公尺內無特別登錄的設施。</p>';
+      }
       return;
     }
 
+    const topPois = realtime.slice(0, 35);
+    const sig = topPois.map(p => `${p.name}:${Math.round(p.distance_m)}:${p.clock_position}`).join("|");
+    if (sig === this.lastPoiRenderSignature) return;
+    this.lastPoiRenderSignature = sig;
+
     let html = "";
-    realtime.forEach((p, idx) => {
+    topPois.forEach((p, idx) => {
       const flag = p.wheelchair === "yes" ? " <span style='color:#22c55e;'>[♿無障礙]</span>" : "";
       const extras = [];
       if (p.opening_hours) extras.push(`營業：${p.opening_hours}`);
@@ -1923,7 +1940,7 @@ class NmapWebApp {
     const cards = this.poiContainer.querySelectorAll(".poi-card");
     cards.forEach((card) => {
       const idx = parseInt(card.getAttribute("data-idx"), 10);
-      const poi = realtime[idx];
+      const poi = topPois[idx];
       card.addEventListener("click", () => this.showPoiDetail(poi));
       card.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -5488,12 +5505,20 @@ window.onHeadingUpdate = function(headingDegrees) {
         hapticFeedback: true
     };
 
-    // 1. 即時同步至前端狀態，確保 3D 空間音效與動態店家方位計算零延遲
+    // 1. 即時同步至前端狀態，確保 3D 空間音效與動態店家方位計算零延遲（僅在畫布可見時以 rAF 合併繪製）
     if (window.app) {
         window.app.localHeading = headingDegrees;
-        if (window.app.lastData && window.app.renderRadarCanvas) {
+        if (window.app.lastData && window.app.renderRadarCanvas && window.app.radarCanvas && window.app.radarCanvas.offsetParent !== null) {
             window.app.lastData.heading_deg = headingDegrees;
-            window.app.renderRadarCanvas(window.app.lastData);
+            if (!window.app.radarRenderScheduled) {
+                window.app.radarRenderScheduled = true;
+                requestAnimationFrame(() => {
+                    window.app.radarRenderScheduled = false;
+                    if (window.app && window.app.lastData) {
+                        window.app.renderRadarCanvas(window.app.lastData);
+                    }
+                });
+            }
         }
     }
 
@@ -5727,8 +5752,24 @@ window.onLocationUpdate = function(lat, lon, accuracy, bearing, speed, motionSta
             });
         }
 
+        const reqStartMs = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
         const handleGpsData = (data) => {
             window.isGpsSyncPending = false;
+            const reqEndMs = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+            const apiLatencyMs = Math.round((reqEndMs - reqStartMs) * 10) / 10;
+            const telemetry = (data && data.telemetry) ? data.telemetry : {};
+            const serverMs = telemetry.server_ms || 0;
+            if (window.app.apiLatencyStats) {
+                window.app.apiLatencyStats.count += 1;
+                window.app.apiLatencyStats.sumMs += apiLatencyMs;
+                window.app.apiLatencyStats.serverSumMs += serverMs;
+                if (apiLatencyMs > window.app.apiLatencyStats.maxMs) {
+                    window.app.apiLatencyStats.maxMs = apiLatencyMs;
+                }
+            }
+            if (apiLatencyMs > 500 && window.app.logAnomaly) {
+                window.app.logAnomaly("GPS_API_SLOW", `GPS 同步延遲過高 (${apiLatencyMs}ms)`, { api_latency_ms: apiLatencyMs, server_ms: serverMs });
+            }
             if (data && data.is_loaded) {
                 if (window.app.recordTrace) {
                     window.app.recordTrace("WORLD_MODEL_SYNC", {
@@ -5736,7 +5777,9 @@ window.onLocationUpdate = function(lat, lon, accuracy, bearing, speed, motionSta
                         snapped_lat: data.lat,
                         snapped_lon: data.lon,
                         road: data.road_info ? data.road_info.street_name : null,
-                        poi_count: data.pois ? data.pois.length : 0
+                        poi_count: data.pois ? data.pois.length : 0,
+                        api_latency_ms: apiLatencyMs,
+                        server_ms: serverMs
                     });
                 }
                 window.app.serverLat = data.lat;
@@ -5828,6 +5871,9 @@ window.onLocationUpdate = function(lat, lon, accuracy, bearing, speed, motionSta
         .then(data => handleGpsData(data))
         .catch(err => {
             window.isGpsSyncPending = false;
+            if (window.app && window.app.logAnomaly) {
+                window.app.logAnomaly("GPS_API_ERROR", `GPS 同步請求失敗: ${String(err)}`);
+            }
             console.error("GPS sync error:", err);
         });
     }

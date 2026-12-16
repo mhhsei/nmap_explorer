@@ -1,4 +1,6 @@
 import math
+import threading
+import time
 from typing import Optional, Dict, Any, Tuple, List
 from nmap.spatial.geometry import destination_point, bearing_to_cardinal, relative_bearing, haversine_distance, calculate_bearing
 from nmap.spatial.world_model import WorldModel
@@ -59,6 +61,9 @@ class ExplorerAgent:
         self.history: List[Tuple[float, float, float, str]] = []
         self.is_loaded: bool = False
         self.is_overseas: bool = False
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_in_flight: bool = False
+        self._last_prefetch_time: float = 0.0
 
     def is_in_taiwan(self, lat: float, lon: float) -> bool:
         """
@@ -294,13 +299,24 @@ class ExplorerAgent:
         if heading_deg is not None and heading_deg >= 0:
             self.heading_deg = heading_deg
 
-        # AOT 預加載：若靠近邊緣（> 60m）則背景預抓前方圖資
+        # AOT 預加載：受並發鎖與 15 秒冷卻保護，防止高頻 GPS 更新狂開重複執行緒
         if tile_dist >= 60.0:
-            import threading
-            ahead_lat, ahead_lon = destination_point(lat, lon, 150.0, self.heading_deg)
-            def _bg_prefetch():
-                self.overpass.fetch_area_data(ahead_lat, ahead_lon, 250.0)
-            threading.Thread(target=_bg_prefetch, daemon=True).start()
+            now_mono = time.monotonic()
+            should_prefetch = False
+            with self._prefetch_lock:
+                if not self._prefetch_in_flight and (now_mono - self._last_prefetch_time >= 15.0):
+                    self._prefetch_in_flight = True
+                    self._last_prefetch_time = now_mono
+                    should_prefetch = True
+            if should_prefetch:
+                ahead_lat, ahead_lon = destination_point(lat, lon, 150.0, self.heading_deg)
+                def _bg_prefetch():
+                    try:
+                        self.overpass.fetch_area_data(ahead_lat, ahead_lon, 250.0)
+                    finally:
+                        with self._prefetch_lock:
+                            self._prefetch_in_flight = False
+                threading.Thread(target=_bg_prefetch, daemon=True).start()
 
         return True, f"GPS 位置已同步 ({round(lat, 5)}, {round(lon, 5)})"
 

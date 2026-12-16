@@ -20,6 +20,28 @@ from nmap.spatial.sidewalk_hazards import SidewalkHazardScanner
 from nmap.spatial.mrt_accessibility import MrtAccessibilityDirectory
 from nmap.spatial.hmm_matcher import HmmMapMatcher
 
+METERS_PER_DEG_LAT = 111139.0
+GRID_CELL_SIZE_DEG = 0.0004
+AREA_GRID_CELL_SIZE_DEG = 0.002
+OFFLINE_POI_QUERY_RADIUS_DEG = 0.005
+POI_DEDUP_RADIUS_M = 18.0
+POI_DEDUP_RADIUS_SQ = POI_DEDUP_RADIUS_M * POI_DEDUP_RADIUS_M
+BUILDING_DEDUP_RADIUS_M = 3.0
+BUILDING_DEDUP_RADIUS_SQ = BUILDING_DEDUP_RADIUS_M * BUILDING_DEDUP_RADIUS_M
+ADDRESS_CONSENSUS_MAX_DIST_M = 40.0
+
+GENERIC_BUILDING_TAGS = frozenset({
+    "apartments", "apartment", "residential", "commercial", "yes", "building",
+    "house", "hotel", "office", "retail", "roof", "terrace", "dormitory",
+    "school", "public", "industrial", "garages", "shed", "service", "detached",
+    "construction", "civic", "hospital", "kindergarten", "kiosk", "warehouse",
+    "建築物", "無名大樓", "房屋"
+})
+_REL_DIR_SECTORS = (
+    "正前方", "右前方", "右側", "右後方",
+    "正後方", "左後方", "左側", "左前方"
+)
+
 
 """
 【台灣 50+ 熱門連鎖品牌大字典 (Taiwan Chain Brand Auto-Recognizer)】
@@ -92,6 +114,13 @@ class SpatialPOI:
         self.floor = raw_poi.get("floor", "") or self.tags.get("floor", "") or "1F"
         self.legal_name = raw_poi.get("legal_name", "") or self.tags.get("legal_name", "")
         self.business_desc = raw_poi.get("business_desc", "") or self.tags.get("business_desc", "")
+        raw_display = self.name or self.legal_name or self.brand or self.category or ""
+        self.clean_name = str(raw_display).strip()
+        self.clean_name_lower = self.clean_name.lower()
+        self.category_lower = (self.category or "").lower()
+        self.is_generic = (not self.clean_name) or (self.clean_name_lower in GENERIC_BUILDING_TAGS)
+        raw_floor_tag = raw_poi.get("floor") or self.tags.get("floor") or self.tags.get("level") or ""
+        self.floor_upper = str(raw_floor_tag).strip().upper()
 
     def calculate_relative(self, ref_lat: float, ref_lon: float, heading_deg: float) -> Dict[str, Any]:
         """
@@ -168,21 +197,21 @@ class WorldModel:
         self.enclosing_areas: List[Dict[str, Any]] = []
         self.house_numbers: List[Dict[str, Any]] = []
         
-        # Spatial Grid indices
-        self.poi_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.road_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.building_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.area_rtree = GridSpatialIndex(cell_size_deg=0.002)
-        self.crossing_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.traffic_signal_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.junction_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.house_number_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        
+        # Spatial Grid indices（44m 微網格加速查詢）
+        self.poi_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.road_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.building_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.area_rtree = GridSpatialIndex(cell_size_deg=AREA_GRID_CELL_SIZE_DEG)
+        self.crossing_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.traffic_signal_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.junction_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.house_number_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+
         # 微型無障礙設施空間索引 (車擋柱/出入口/階梯/公眾微設施)
-        self.barrier_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.entrance_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.steps_rtree = GridSpatialIndex(cell_size_deg=0.001)
-        self.micro_amenity_rtree = GridSpatialIndex(cell_size_deg=0.001)
+        self.barrier_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.entrance_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.steps_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+        self.micro_amenity_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
 
         self.barriers: List[Dict[str, Any]] = []
         self.entrances: List[Dict[str, Any]] = []
@@ -252,18 +281,18 @@ class WorldModel:
         4. 呼叫 gc.collect() 即時釋放暫存 JSON 結構，維護記憶體健康。
         """
         with self.rtree_lock:
-            self.poi_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.road_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.building_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.area_rtree = GridSpatialIndex(cell_size_deg=0.002)
-            self.crossing_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.traffic_signal_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.junction_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.house_number_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.barrier_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.entrance_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.steps_rtree = GridSpatialIndex(cell_size_deg=0.001)
-            self.micro_amenity_rtree = GridSpatialIndex(cell_size_deg=0.001)
+            self.poi_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.road_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.building_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.area_rtree = GridSpatialIndex(cell_size_deg=AREA_GRID_CELL_SIZE_DEG)
+            self.crossing_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.traffic_signal_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.junction_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.house_number_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.barrier_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.entrance_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.steps_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
+            self.micro_amenity_rtree = GridSpatialIndex(cell_size_deg=GRID_CELL_SIZE_DEG)
             self.next_external_poi_id = 1000000
             self.hmm_matcher.reset()
 
@@ -521,7 +550,7 @@ class WorldModel:
                 self.junction_rtree.insert(j_idx, (n_lon, n_lat, n_lon, n_lat), obj=(node_id, physical_degree, n_lat, n_lon, junction_meta))
                 j_idx += 1
 
-        # 4. 構建大樓輪廓空間索引 (使用多邊形外接矩形以支援快速點包含快篩)
+        # 4. 構建大樓輪廓空間索引（建表階段預先快取顯示名稱與中心點，避免查詢熱路徑重複計算）
         b_idx = 0
         for b in self.buildings:
             geom = b.get("geometry", [])
@@ -531,10 +560,29 @@ class WorldModel:
                 min_lon = min(p[1] for p in geom)
                 max_lon = max(p[1] for p in geom)
                 bounds = (min_lon, min_lat, max_lon, max_lat)
+                b["cached_lat"] = sum(p[0] for p in geom) / len(geom)
+                b["cached_lon"] = sum(p[1] for p in geom) / len(geom)
             else:
-                c_lat = b.get("center_lat", 0.0)
-                c_lon = b.get("center_lon", 0.0)
+                c_lat = b.get("center_lat") or b.get("lat") or 0.0
+                c_lon = b.get("center_lon") or b.get("lon") or 0.0
                 bounds = (c_lon, c_lat, c_lon, c_lat)
+                b["cached_lat"] = c_lat
+                b["cached_lon"] = c_lon
+
+            t = b.get("tags", {}) if isinstance(b, dict) else {}
+            raw_bname = str(b.get("name") or t.get("name") or t.get("name:zh") or t.get("description") or "").strip()
+            if not raw_bname or raw_bname.lower() in GENERIC_BUILDING_TAGS:
+                street = t.get("addr:street") or t.get("street") or ""
+                hn = t.get("addr:housenumber") or t.get("housenumber") or ""
+                if street and hn:
+                    b["resolved_display_name"] = f"{street}{hn}號 (大樓)"
+                elif hn:
+                    b["resolved_display_name"] = f"{hn}號 (大樓)"
+                else:
+                    b["resolved_display_name"] = ""
+            else:
+                b["resolved_display_name"] = raw_bname
+
             self.building_rtree.insert(b_idx, bounds, obj=b)
             b_idx += 1
 
@@ -604,7 +652,7 @@ class WorldModel:
 
         if target_ref_lat is not None and target_ref_lon is not None:
             try:
-                offline_pois = self.poi_fetcher.fetch_offline_pois(target_ref_lat, target_ref_lon, radius_deg=0.015)
+                offline_pois = self.poi_fetcher.fetch_offline_pois(target_ref_lat, target_ref_lon, radius_deg=OFFLINE_POI_QUERY_RADIUS_DEG)
                 existing_keys = {(p.name, round(p.lat, 4), round(p.lon, 4)) for p in self.pois if hasattr(p, 'name')}
                 with self.rtree_lock:
                     for p in offline_pois:
@@ -725,8 +773,7 @@ class WorldModel:
         best_dist = 999999.0
         best_road = None
 
-        for item in self.road_rtree.intersection(bounds, objects=True):
-            road = item.object
+        for road in self.road_rtree.query_raw(bounds):
             geom = road.get("geometry", [])
             if len(geom) < 2:
                 continue
@@ -852,150 +899,188 @@ class WorldModel:
         heading_deg: float,
         radius_m: float = 60.0,
         category: Optional[str] = None,
-        target_floor: Optional[str] = None
+        target_floor: Optional[str] = None,
+        max_results: Optional[int] = None,
+        skip_address_consensus: bool = False
     ) -> List[Dict[str, Any]]:
         """
-        【查詢半徑 radius_m 內的所有店家、設施與地標大樓】
-        作用：依據距離排序，回傳包含鐘點方位（如 3點鐘方向）、相對方向（如 右側）與距離公尺數的完整 POI 列表。
-        精準依據 3.0 公尺閾值去重同名實體，並將無名建築過濾或轉正為門牌地址，徹底消滅無意義的 apartments 雜訊。
+        【查詢半徑 radius_m 內的所有店家、設施與地標大樓 (O(N) 分桶去重極速版)】
+        優化重點：
+        1. 使用 query_raw 零包裝查詢並以局部平面 dx/dy 提早剪枝，免去 80% 三角函數開銷。
+        2. 修復原本算出 is_dup 卻漏寫 continue 的去重漏判 Bug，並將 O(N^2) 去重升級為 O(N) 名稱分桶。
+        3. 僅對 <= 40m 的近距無地址店家執行門牌共識仲裁，遠距店家跳過全區投票。
         """
-        results = []
+        results: List[Dict[str, Any]] = []
         cos_lat = max(math.cos(math.radians(lat)), 0.1)
-        radius_deg_lon = radius_m / (111139.0 * cos_lat)
-        radius_deg_lat = radius_m / 111139.0
+        m_per_lat = METERS_PER_DEG_LAT
+        m_per_lon = METERS_PER_DEG_LAT * cos_lat
+        radius_deg_lon = radius_m / m_per_lon
+        radius_deg_lat = radius_m / m_per_lat
         bounds = (lon - radius_deg_lon, lat - radius_deg_lat, lon + radius_deg_lon, lat + radius_deg_lat)
         category_lower = category.lower() if category else None
+        target_floor_upper = target_floor.strip().upper() if target_floor else None
+        radius_sq = radius_m * radius_m
 
-        generic_tags = {
-            "apartments", "apartment", "residential", "commercial", "yes", "building", 
-            "house", "hotel", "office", "retail", "roof", "terrace", "dormitory", 
-            "school", "public", "industrial", "garages", "shed", "service", "detached",
-            "construction", "civic", "hospital", "kindergarten", "kiosk", "warehouse",
-            "建築物", "無名大樓", "房屋"
-        }
-
-        def resolve_building_display_name(bldg_obj) -> str:
-            t = bldg_obj.get("tags", {}) if isinstance(bldg_obj, dict) else getattr(bldg_obj, "tags", {})
-            n = bldg_obj.get("name") if isinstance(bldg_obj, dict) else getattr(bldg_obj, "name", "")
-            if not n:
-                n = t.get("name") or t.get("name:zh") or t.get("description") or ""
-            clean_n = str(n).strip()
-            if not clean_n or clean_n.lower() in generic_tags or clean_n in ("建築物", "無名大樓", "房屋"):
-                street = t.get("addr:street") or t.get("street") or ""
-                hn = t.get("addr:housenumber") or t.get("housenumber") or ""
-                if street and hn:
-                    return f"{street}{hn}號 (大樓)"
-                elif hn:
-                    return f"{hn}號 (大樓)"
-                return ""
-            return clean_n
+        seen_poi_by_name: Dict[str, List[Tuple[float, float]]] = {}
+        seen_bldg_by_name: Dict[str, List[Tuple[float, float]]] = {}
 
         with self.rtree_lock:
             # 1. 檢索周遭店家與離線地標
-            for item in self.poi_rtree.intersection(bounds, objects=True):
-                poi = item.object
-                poi_name = poi.name or poi.tags.get("legal_name") or poi.tags.get("brand") or poi.category
-                if not poi_name:
-                    continue
-
-                clean_poi_name = str(poi_name).strip()
-                if clean_poi_name.lower() in generic_tags:
+            for poi in self.poi_rtree.query_raw(bounds):
+                if poi.is_generic:
                     continue
 
                 if category_lower:
-                    if category_lower not in poi.category.lower() and category_lower not in clean_poi_name.lower():
+                    if category_lower not in poi.category_lower and category_lower not in poi.clean_name_lower:
                         continue
 
-                # 同名店家 18.0 公尺以內去重判定（跨資料庫 OSM/Overture 經緯度微差視為同一店家/重複標記；> 18.0m 視為不同分店）
-                is_dup = False
-                for existing in results:
-                    if existing.get("name") == clean_poi_name:
-                        if haversine_distance(poi.lat, poi.lon, existing["lat"], existing["lon"]) <= 18.0:
+                # 樓層垂直空間過濾 (消滅人在 2F 卻報讀 1F 店家的越級誤報)
+                if target_floor_upper and poi.floor_upper and poi.floor_upper != target_floor_upper:
+                    continue
+
+                dx = (poi.lon - lon) * m_per_lon
+                dy = (poi.lat - lat) * m_per_lat
+                dist_sq = dx * dx + dy * dy
+                if dist_sq > radius_sq:
+                    continue
+
+                clean_poi_name = poi.clean_name
+                bucket = seen_poi_by_name.get(clean_poi_name)
+                if bucket is not None:
+                    is_dup = False
+                    for ex, ey in bucket:
+                        ddx = dx - ex
+                        ddy = dy - ey
+                        if ddx * ddx + ddy * ddy <= POI_DEDUP_RADIUS_SQ:
                             is_dup = True
                             break
-                # 樓層垂直空間過濾 (消滅人在 2F 卻報讀 1F 店家的越級誤報)
-                if target_floor:
-                    poi_floor = getattr(poi, "floor", None) or poi.tags.get("floor") or poi.tags.get("level")
-                    if poi_floor and poi_floor.strip().upper() != target_floor.strip().upper():
+                    if is_dup:
                         continue
+                    bucket.append((dx, dy))
+                else:
+                    seen_poi_by_name[clean_poi_name] = [(dx, dy)]
 
-                rel = poi.calculate_relative(lat, lon, heading_deg)
-                if rel["distance_m"] <= radius_m:
-                    if not rel.get("name"):
-                        rel["name"] = clean_poi_name
-                    
-                    # 門牌地址空間共識仲裁：若店家未直接記載門牌，透過周遭實體門牌投票消除十字路口路名誤判
-                    if not rel.get("address"):
-                        rel["address"] = self.resolve_poi_address_by_consensus(
-                            poi.lat, poi.lon, rel.get("street", ""), rel.get("housenumber", "")
-                        )
+                dist_m = math.sqrt(dist_sq)
+                target_brng = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
+                rel_brng = (target_brng - heading_deg + 360.0) % 360.0
+                if rel_brng > 180.0:
+                    rel_brng -= 360.0
+                norm_deg = rel_brng if rel_brng >= 0.0 else rel_brng + 360.0
+                clock_hr = int((norm_deg + 15.0) // 30.0) % 12
+                if clock_hr == 0:
+                    clock_hr = 12
+                rel_dir = _REL_DIR_SECTORS[int((norm_deg + 22.5) // 45.0) % 8]
+                cardinal = bearing_to_cardinal(target_brng)
 
-                    results.append(rel)
+                address = poi.address
+                if not address and not skip_address_consensus and dist_m <= ADDRESS_CONSENSUS_MAX_DIST_M:
+                    address = self.resolve_poi_address_by_consensus(
+                        poi.lat, poi.lon, poi.street, poi.housenumber
+                    )
 
-            # 2. 同步納入周遭具名社區大樓與地標建築物（如：宏國青山、大旭地社區等）
-            for b_item in self.building_rtree.intersection(bounds, objects=True):
-                bldg = b_item.object
-                b_name = resolve_building_display_name(bldg)
+                results.append({
+                    "id": poi.id,
+                    "name": clean_poi_name,
+                    "category": poi.category,
+                    "lat": poi.lat,
+                    "lon": poi.lon,
+                    "distance_m": round(dist_m, 1),
+                    "bearing_deg": round(target_brng, 1),
+                    "relative_bearing_deg": round(rel_brng, 1),
+                    "clock_position": f"{clock_hr}點鐘方向",
+                    "cardinal_direction": cardinal,
+                    "relative_direction": rel_dir,
+                    "phone": poi.phone,
+                    "website": poi.website,
+                    "opening_hours": poi.opening_hours,
+                    "wheelchair": poi.wheelchair,
+                    "level": poi.level,
+                    "cuisine": poi.cuisine,
+                    "brand": poi.brand,
+                    "payment": poi.payment,
+                    "takeaway": poi.takeaway,
+                    "address": address,
+                    "street": poi.street,
+                    "housenumber": poi.housenumber,
+                    "floor": poi.floor,
+                    "legal_name": poi.legal_name,
+                    "business_desc": poi.business_desc,
+                    "tags": poi.tags
+                })
+
+            # 2. 同步納入周遭具名社區大樓與地標建築物
+            for bldg in self.building_rtree.query_raw(bounds):
+                if isinstance(bldg, dict):
+                    b_name = bldg.get("resolved_display_name", "")
+                    b_lat = bldg.get("cached_lat", lat)
+                    b_lon = bldg.get("cached_lon", lon)
+                else:
+                    b_name = getattr(bldg, "name", "")
+                    b_lat = getattr(bldg, "center_lat", getattr(bldg, "lat", lat))
+                    b_lon = getattr(bldg, "center_lon", getattr(bldg, "lon", lon))
+
                 if not b_name:
                     continue
-                
-                b_geom = bldg.get("geometry", []) if isinstance(bldg, dict) else getattr(bldg, "geometry", [])
-                if b_geom and len(b_geom) > 0:
-                    b_lat = sum(p[0] for p in b_geom) / len(b_geom)
-                    b_lon = sum(p[1] for p in b_geom) / len(b_geom)
-                else:
-                    b_lat = (bldg.get("center_lat") or bldg.get("lat") or lat) if isinstance(bldg, dict) else getattr(bldg, "center_lat", getattr(bldg, "lat", lat))
-                    b_lon = (bldg.get("center_lon") or bldg.get("lon") or lon) if isinstance(bldg, dict) else getattr(bldg, "center_lon", getattr(bldg, "lon", lon))
-
-                # 同名地標/大樓 3.0 公尺以內去重
-                is_dup = False
-                for existing in results:
-                    if existing.get("name") == b_name:
-                        if haversine_distance(b_lat, b_lon, existing["lat"], existing["lon"]) <= 3.0:
-                            is_dup = True
-                            break
-                if is_dup:
+                if category_lower and category_lower not in b_name.lower() and category_lower not in "landmark_and_historical_building":
                     continue
 
-                dist_m = haversine_distance(lat, lon, b_lat, b_lon)
-                if dist_m <= radius_m:
-                    brng = calculate_bearing(lat, lon, b_lat, b_lon)
-                    rel_bearing = (brng - heading_deg + 360.0) % 360.0
-                    clock_hr = int((rel_bearing + 15) // 30) % 12
-                    if clock_hr == 0:
-                        clock_hr = 12
+                dx = (b_lon - lon) * m_per_lon
+                dy = (b_lat - lat) * m_per_lat
+                dist_sq = dx * dx + dy * dy
+                if dist_sq > radius_sq:
+                    continue
 
-                    rel_dir = "正前方" if (rel_bearing <= 22.5 or rel_bearing >= 337.5) else \
-                              ("右前方" if rel_bearing < 67.5 else \
-                              ("右側" if rel_bearing < 112.5 else \
-                              ("右後方" if rel_bearing < 157.5 else \
-                              ("正後方" if rel_bearing <= 202.5 else \
-                              ("左後方" if rel_bearing < 247.5 else \
-                              ("左側" if rel_bearing < 292.5 else "左前方"))))))
+                bucket = seen_bldg_by_name.get(b_name)
+                if bucket is not None:
+                    is_dup = False
+                    for ex, ey in bucket:
+                        ddx = dx - ex
+                        ddy = dy - ey
+                        if ddx * ddx + ddy * ddy <= BUILDING_DEDUP_RADIUS_SQ:
+                            is_dup = True
+                            break
+                    if is_dup:
+                        continue
+                    bucket.append((dx, dy))
+                else:
+                    seen_bldg_by_name[b_name] = [(dx, dy)]
 
-                    results.append({
-                        "id": f"bldg_{b_name}_{round(b_lat,4)}",
-                        "name": b_name,
-                        "category": "landmark_and_historical_building",
-                        "lat": b_lat,
-                        "lon": b_lon,
-                        "distance_m": round(dist_m, 1),
-                        "bearing_deg": round(brng, 1),
-                        "relative_bearing_deg": round(rel_bearing, 1),
-                        "clock_position": f"{clock_hr}點鐘方向",
-                        "clock_direction": f"{clock_hr}點鐘方向",
-                        "relative_direction": rel_dir,
-                        "phone": "",
-                        "website": "",
-                        "opening_hours": "常態開放",
-                        "wheelchair": "♿ 具備 1 樓平整入口",
-                        "level": "1F",
-                        "floor": "1F",
-                        "address": b_name if "號" in b_name else "",
-                        "tags": {"building": "residential"}
-                    })
+                dist_m = math.sqrt(dist_sq)
+                target_brng = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
+                rel_brng = (target_brng - heading_deg + 360.0) % 360.0
+                if rel_brng > 180.0:
+                    rel_brng -= 360.0
+                norm_deg = rel_brng if rel_brng >= 0.0 else rel_brng + 360.0
+                clock_hr = int((norm_deg + 15.0) // 30.0) % 12
+                if clock_hr == 0:
+                    clock_hr = 12
+                rel_dir = _REL_DIR_SECTORS[int((norm_deg + 22.5) // 45.0) % 8]
+
+                results.append({
+                    "id": f"bldg_{b_name}_{round(b_lat,4)}",
+                    "name": b_name,
+                    "category": "landmark_and_historical_building",
+                    "lat": b_lat,
+                    "lon": b_lon,
+                    "distance_m": round(dist_m, 1),
+                    "bearing_deg": round(target_brng, 1),
+                    "relative_bearing_deg": round(rel_brng, 1),
+                    "clock_position": f"{clock_hr}點鐘方向",
+                    "clock_direction": f"{clock_hr}點鐘方向",
+                    "relative_direction": rel_dir,
+                    "phone": "",
+                    "website": "",
+                    "opening_hours": "常態開放",
+                    "wheelchair": "♿ 具備 1 樓平整入口",
+                    "level": "1F",
+                    "floor": "1F",
+                    "address": b_name if "號" in b_name else "",
+                    "tags": {"building": "residential"}
+                })
 
         results.sort(key=lambda x: x["distance_m"])
+        if max_results is not None and max_results > 0 and len(results) > max_results:
+            return results[:max_results]
         return results
 
     def _detect_campus_or_park_context(self, lat: float, lon: float, radius_m: float = 80.0) -> Optional[str]:

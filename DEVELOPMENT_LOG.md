@@ -45,6 +45,20 @@
 
 *(狀態燈號：🔴 尚未開始 / 🟡 進行中 / 🟢 已完成)*
 
+### [v1.0.17.20 - 2026-12-16] - 後端空間引擎 14.4 倍極速化、18 米同名去重修復、多執行緒伺服器與效能遙測升級
+
+1. **⚡ 空間檢索與狀態管線 14.44x 極速提升 (`world_model.py`, `intersection.py`, `grid_index.py`, `server.py`)**：
+   - `GridSpatialIndex` 細化為 `0.0004°`（約 44 公尺）微網格，並新增零包裝 `query_raw` 方法消除熱路徑物件配置開銷。
+   - `WorldModel.get_nearby_pois` 以局部平面 `dx/dy` 提早剪枝、建表期預先快取建物中心與顯示名稱、18m/3m 同名去重升級為 O(N) 名稱分桶（並一併修復原本算出 `is_dup` 卻漏寫 `continue` 的重複店家漏判 Bug），且僅對 `<= 40m` 近距無門牌店家執行門牌共識仲裁，實測 `get_nearby_pois` 加速 **7.06x**。
+   - `IntersectionAnalyzer.analyze` 改用漸進式搜尋半徑（120m 優先命中再視需求擴大至 500m），並支援高頻輕量模式跳過 1200 公尺四向全掃描。
+   - `server.py` 的 `build_status_dict` 支援 `lightweight=True`，日常高頻 `update_gps_direct`、`/api/gps` 與 `/api/turn` 完整保留所有安全/號誌/障礙物/近距店家資料並跳過冗餘全區建築與長篇報告，實測單次狀態建構從 `32.443 ms` 降至 `2.247 ms`（**14.44x 加速**）。
+2. **🧵 多執行緒併發伺服器與 AOT 防重入 (`server_runner.py`, `explorer.py`)**：
+   - `server_runner.py` 導入 `ThreadedWSGIRefServer`（多執行緒靜默 WSGI），解除高頻請求排隊阻塞。
+   - `explorer.py` 的背景 AOT 預載加入並發鎖與 15 秒冷卻保護，避免移動時重複開執行緒。
+3. **📊 原生防抖微調、前端渲染減負與 10 合 1 效能遙測 (`LocationSensorBridge.kt`, `WebAppInterface.kt`, `app.js`)**：
+   - `LocationSensorBridge` 加入地磁偏角 2km 距離快取，並將軌跡緩衝上限擴大至 `10,000` 筆（搭配 `synchronized` 安全裁剪）。
+   - `app.js` 僅在雷達畫布實際可見時以 `requestAnimationFrame` 重繪、POI 列表加入指紋防重繪，並於 10 合 1 診斷日誌補入 `camera_permission_granted`、`avg_api_latency_ms`、`max_api_latency_ms`、`avg_server_ms` 與延遲/請求異常自動紀錄。
+
 ### [v1.0.17.19 - 2026-09-11] - 視障定向行動 (O&M) 五大核心痛點專案級深度重構與工程閉環修復 (P1~P5)
 
 #### 🎯 視障用路痛點與實機診斷回饋（Pixel 6a 實測日誌溯源）

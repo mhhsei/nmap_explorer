@@ -780,6 +780,13 @@ class WebAppInterface(private val context: Context, private val webView: WebView
                     put("version_code", versionCode)
                     put("max_memory_mb", Runtime.getRuntime().maxMemory() / (1024 * 1024))
                     put("location_permission_granted", hasLocationPermission())
+                    put(
+                        "camera_permission_granted",
+                        androidx.core.content.ContextCompat.checkSelfPermission(
+                            context,
+                            android.Manifest.permission.CAMERA
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    )
                 })
                 put("power_and_environment", org.json.JSONObject().apply {
                     put("is_power_save_mode", isPowerSaveMode)

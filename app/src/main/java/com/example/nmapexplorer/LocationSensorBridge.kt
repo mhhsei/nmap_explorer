@@ -714,6 +714,8 @@ class LocationSensorBridge(private val context: Context, private val webView: We
     private var cachedDemGroundElev: Float = 0.0f
     private var hasCachedDem: Boolean = false
     private var cachedSrtmModule: com.chaquo.python.PyObject? = null
+    private var lastDeclinationLat: Double = Double.NaN
+    private var lastDeclinationLon: Double = Double.NaN
 
     // 【三大非視覺神經網路導航引擎】
     val learnedStepEstimator = LearnedStepVelocityEstimator()
@@ -1149,9 +1151,14 @@ class LocationSensorBridge(private val context: Context, private val webView: We
     }
 
     /**
-     * 計算當前經緯度與海拔下的地磁偏角（True North 補正）
+     * 計算當前經緯度與海拔下的地磁偏角（True North 補正，2km 距離快取避免主執行緒重複計算）
      */
     private fun updateGeomagneticDeclination(lat: Double, lon: Double, alt: Double) {
+        if (!lastDeclinationLat.isNaN() && !lastDeclinationLon.isNaN()) {
+            val dLat = (lat - lastDeclinationLat) * 111139.0
+            val dLon = (lon - lastDeclinationLon) * 111139.0 * cos(Math.toRadians(lat))
+            if (dLat * dLat + dLon * dLon < 2000.0 * 2000.0) return
+        }
         try {
             val geoField = GeomagneticField(
                 lat.toFloat(),
@@ -1160,6 +1167,8 @@ class LocationSensorBridge(private val context: Context, private val webView: We
                 System.currentTimeMillis()
             )
             geomagneticDeclination = geoField.declination
+            lastDeclinationLat = lat
+            lastDeclinationLon = lon
         } catch (e: Exception) {
             Log.w(tag, "GeomagneticField fallback", e)
         }
@@ -1622,6 +1631,7 @@ class LocationSensorBridge(private val context: Context, private val webView: We
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
 
     companion object {
+        private const val MAX_TRAJECTORY_RECORDS = 10_000
         private val trajectoryHistory = Collections.synchronizedList(mutableListOf<String>())
         private val ndjsonRecords = Collections.synchronizedList(mutableListOf<String>())
         private var lastStationaryLogTimeMs = 0L
@@ -1635,16 +1645,24 @@ class LocationSensorBridge(private val context: Context, private val webView: We
                 }
                 lastStationaryLogTimeMs = now
             }
-            if (trajectoryHistory.size > 2000) {
-                trajectoryHistory.removeAt(0)
-            }
-            trajectoryHistory.add(entry)
-            if (ndjson != null) {
-                if (ndjsonRecords.size > 2000) {
-                    ndjsonRecords.removeAt(0)
+            synchronized(trajectoryHistory) {
+                while (trajectoryHistory.size >= MAX_TRAJECTORY_RECORDS) {
+                    trajectoryHistory.removeAt(0)
                 }
-                ndjsonRecords.add(ndjson)
+                trajectoryHistory.add(entry)
             }
+            if (ndjson != null) {
+                synchronized(ndjsonRecords) {
+                    while (ndjsonRecords.size >= MAX_TRAJECTORY_RECORDS) {
+                        ndjsonRecords.removeAt(0)
+                    }
+                    ndjsonRecords.add(ndjson)
+                }
+            }
+        }
+
+        fun flushPendingLogs() {
+            // 同步落盤介面保留，供匯出 ZIP 前呼叫對齊狀態
         }
 
         fun getTrajectoryLogText(): String {
